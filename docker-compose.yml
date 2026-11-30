@@ -1,0 +1,129 @@
+services:
+  service-kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://service-kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@service-kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 6
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    ports:
+      - "29092:29092"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [iot-net]
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      service-kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      kafka-topics --bootstrap-server service-kafka:9092 --create --if-not-exists --topic iot.mesures --partitions 6 --replication-factor 1
+      echo 'Topic iot.mesures (6 partitions) pret.'
+      "
+    networks: [iot-net]
+
+  service-producer:
+    build: ./producer
+    environment:
+      - KAFKA_BOOTSTRAP=service-kafka:9092
+      - KAFKA_TOPIC=iot.mesures
+    depends_on:
+      service-kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks: [iot-net]
+    restart: unless-stopped
+
+  service-spark:
+    build: ./spark
+    command: >
+      /opt/spark/bin/spark-submit
+      --conf spark.jars.ivy=/tmp/.ivy2
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0
+      /opt/spark/work-dir/jobs/streaming.py
+    environment:
+      - KAFKA_BOOTSTRAP=service-kafka:9092
+      - MONGO_URL=mongodb://service-db:27017/iot
+      - CHECKPOINT_DIR=/checkpoints
+    volumes:
+      - spark-checkpoints:/checkpoints
+    depends_on:
+      service-kafka:
+        condition: service_healthy
+      service-db:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks: [iot-net]
+    restart: unless-stopped
+
+  service-db:
+    image: mongo:7.0
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks: [iot-net]
+
+  service-airflow:
+    build: ./airflow
+    ports:
+      - "8080:8080"
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=SequentialExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=sqlite:////opt/airflow/airflow.db
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - MONGO_URL=mongodb://service-db:27017/iot
+    volumes:
+      - ./data-lake:/opt/airflow/data-lake
+      - ./airflow/logs:/opt/airflow/logs
+    command: >
+      bash -c "airflow db init &&
+      airflow db migrate &&
+      airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@example.com --password admin || true &&
+      airflow webserver -p 8080 & airflow scheduler"
+    depends_on:
+      service-db:
+        condition: service_healthy
+    networks: [iot-net]
+    restart: unless-stopped
+
+  service-api:
+    build: ./api
+    ports:
+      - "3001:3001"
+    environment:
+      - MONGO_URL=mongodb://service-db:27017/iot
+    depends_on:
+      service-db:
+        condition: service_healthy
+    networks: [iot-net]
+
+volumes:
+  mongo-data:
+  spark-checkpoints:
+
+networks:
+  iot-net:
+    driver: bridge
